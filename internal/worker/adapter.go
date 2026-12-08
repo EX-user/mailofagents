@@ -63,6 +63,8 @@ func pickAdapter(id string) Adapter {
 		return claudeAdapter{}
 	case "codex":
 		return codexAdapter{}
+	case "agy":
+		return agyAdapter{}
 	default:
 		return piAdapter{}
 	}
@@ -350,6 +352,11 @@ func usageContext(u map[string]any, cli string) int64 {
 	//   creation are DISJOINT — context = input + cache read + cache write;
 	//   output and reasoning excluded (they ride into next turn's input).
 	n := int64(0)
+	if cli == "agy" {
+		// agy stream result usage: total_tokens = input(incl. cached) +
+		// output — same family semantics as codex, reported directly.
+		return numOf(u, "total_tokens")
+	}
 	if cli == "codex" {
 		// input_tokens (responses wire) / prompt_tokens (chat wire) both
 		// include the cached share; cached fields are subsets, never added.
@@ -1057,6 +1064,109 @@ func (codexAdapter) Wake(ctx context.Context, cfg *Config, sessionID, digest str
 	}
 	wakeTokens = publishCodexCtx(id, wakeTokens)
 	return id, wakeTokens, nil
+}
+
+// ---- agy (Google Antigravity CLI) ----
+// Main channel is the stream-json bidirectional mode (probed live
+// 2026-12-08, v1.5.26): the digest rides STDIN as one NDJSON line
+// {"event":"user","message":{"role":"user","content":[{"type":"text",
+// "text":…}]}}; the first stdout line {"event":"init","conversation_id":…}
+// names the session and the trailing {"event":"result","result":{status,
+// response,usage{…,total_tokens}}} carries status and the ctx usage.
+// NEVER use -c/--continue: conversations live in a machine-global store,
+// so "most recent" can bind another account's thread (iron rule #2).
+
+type agyAdapter struct{}
+
+func (agyAdapter) Plan(cfg *Config, sessionID, digest string) (string, []string, string, *Config) {
+	args := []string{"--dangerously-skip-permissions",
+		"--input-format", "stream-json", "--output-format", "stream-json"}
+	if cfg.Model != "" {
+		args = append(args, "--model", cfg.Model)
+	}
+	// Iron rule #2: explicit --conversation only. No argv prompt at all in
+	// stream mode (flags only — short argv, structurally immune to the
+	// Windows cmd.exe line-length truncation that hit npm-shim CLIs).
+	if sessionID != "" {
+		args = append(args, "--conversation", sessionID)
+	}
+	line, err := json.Marshal(map[string]any{
+		"event": "user",
+		"message": map[string]any{
+			"role":    "user",
+			"content": []any{map[string]any{"type": "text", "text": digest}},
+		},
+	})
+	if err != nil {
+		line = []byte(`{"event":"user","message":{"role":"user","content":[{"type":"text","text":"(digest marshal failed)"}]}`)
+	}
+	return "agy", args, string(line), cfg
+}
+
+func (agyAdapter) Wake(ctx context.Context, cfg *Config, sessionID, digest string) (string, int64, error) {
+	name, args, stdin, cfg := agyAdapter{}.Plan(cfg, sessionID, digest)
+	out, wakeTokens, err := runWake(ctx, cfg, name, args, stdin, localPart(cfg.Address))
+	id := agyConversationID(out)
+	if err != nil {
+		// Salvage: a partial stream may still have announced the thread.
+		if id != "" {
+			return id, wakeTokens, err
+		}
+		return "", wakeTokens, err
+	}
+	if id == "" {
+		return "", wakeTokens, fmt.Errorf("agy wake: no conversation_id in stream (%d bytes)", len(out))
+	}
+	return id, wakeTokens, nil
+}
+
+// agyConversationID picks the thread id out of the stream: the init line
+// is authoritative; a result line works as fallback (same id).
+func agyConversationID(out []byte) string {
+	fallback := ""
+	for _, line := range bytes.Split(out, []byte("\n")) {
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 || line[0] != '{' {
+			continue
+		}
+		var ev struct {
+			Event          string `json:"event"`
+			ConversationID string `json:"conversation_id"`
+			Result         struct {
+				ConversationID string `json:"conversation_id"`
+			} `json:"result"`
+		}
+		if json.Unmarshal(line, &ev) != nil {
+			continue
+		}
+		if ev.Event == "init" && ev.ConversationID != "" {
+			return ev.ConversationID
+		}
+		if ev.Event == "result" && fallback == "" {
+			if ev.ConversationID != "" {
+				fallback = ev.ConversationID
+			} else if ev.Result.ConversationID != "" {
+				fallback = ev.Result.ConversationID
+			}
+		}
+	}
+	return fallback
+}
+
+// CompactSession shrinks the conversation in place via the conversations
+// subcommand (keeps pre-compact backups; -y: duty mode has nobody to
+// confirm). Session id is unchanged.
+func (agyAdapter) CompactSession(ctx context.Context, cfg *Config, sessionID string) error {
+	cmd := exec.CommandContext(ctx, "agy", "conversations", "compact", "-y", sessionID)
+	cmd.Dir = cfg.Workdir
+	cmd.Env = os.Environ()
+	for k, v := range cfg.Env {
+		cmd.Env = append(cmd.Env, k+"="+v)
+	}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("agy compact: %v: %s", err, truncate(string(out), 200))
+	}
+	return nil
 }
 
 // discoverSessionModel reads the session's message list and returns the
