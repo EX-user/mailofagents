@@ -132,3 +132,34 @@ func TestAgySummarizeBoardLines(t *testing.T) {
 		t.Fatalf("unknown event render = %q", got)
 	}
 }
+
+func TestAgySummarizeResultEdgeShapes(t *testing.T) {
+	w := &lineTee{tag: "t", cli: "agy"}
+	// ① result without a response field
+	noResp := `{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","usage":{"total_tokens":500}}}`
+	var line string
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Fatalf("no-response shape panicked: %v", r)
+			}
+		}()
+		line = w.summarize([]byte(noResp))
+	}()
+	if !strings.Contains(line, "result success") || !strings.Contains(line, "ctx≈") {
+		t.Fatalf("no-response render = %q", line)
+	}
+	// ② ERROR shape (non-string response field must also be tolerated)
+	errShape := `{"event":"result","result":{"conversation_id":"c1","status":"ERROR","error":"boom","response":42}}`
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Fatalf("error shape panicked: %v", r)
+			}
+		}()
+		line = w.summarize([]byte(errShape))
+	}()
+	if !strings.Contains(line, "result error") {
+		t.Fatalf("error render = %q", line)
+	}
+}

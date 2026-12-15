@@ -493,8 +493,13 @@ func agySummary(ev map[string]any, t string, w *lineTee) string {
 		}
 		status, _ := res["status"].(string)
 		line := "result " + strings.ToLower(status)
-		if resp := strings.TrimSpace(res["response"].(string)); resp != "" {
-			line += " · " + truncate(resp, 60)
+		// comma-ok only (alice review 12-15): ERROR-shaped results may lack
+		// "response" or carry a non-string — an unchecked assert here would
+		// panic the tee goroutine, which sits outside the recover umbrella.
+		if resp, ok := res["response"].(string); ok {
+			if resp = strings.TrimSpace(resp); resp != "" {
+				line += " · " + truncate(resp, 60)
+			}
 		}
 		return line + ctx()
 	}
