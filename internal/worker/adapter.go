@@ -402,11 +402,24 @@ func (w *lineTee) summarize(line []byte) string {
 		var ev map[string]any
 		if json.Unmarshal(line, &ev) == nil {
 			t, _ := ev["type"].(string)
+			if t == "" && w.cli == "agy" {
+				// agy streams use "event" instead of "type" (probe
+				// 2026-12-08); without this the board box showed raw
+				// json(...) dumps (boss screenshot 12-15).
+				if e, ok := ev["event"].(string); ok {
+					t = e
+				}
+			}
 			if t == "" {
 				if id, ok := ev["session_id"].(string); ok {
 					return "session_id=" + truncate(id, 20) + " result=" + truncate(stringOf(ev["result"]), 80)
 				}
 				return "json(" + truncate(string(line), 60) + ")"
+			}
+			if w.cli == "agy" {
+				if line := agySummary(ev, t, w); line != "" || t == "init" {
+					return line
+				}
 			}
 			var parts []string
 			if s := findText(ev); s != "" {
@@ -440,6 +453,57 @@ func (w *lineTee) summarize(line []byte) string {
 		}
 	}
 	return "out | " + truncate(string(line), 100)
+}
+
+// agySummary renders agy stream events on the board (probe 2026-12-08):
+// init is silent (the row itself already says the session lives),
+// step_update shows step type/state with the live ctx high-water, result
+// shows status + the answer head. Empty return with a known event = skip
+// the line entirely; unknown events fall through to the generic path.
+func agySummary(ev map[string]any, t string, w *lineTee) string {
+	ctx := func() string {
+		if n := contextTokens(ev, w.cli); n > 0 {
+			if n > w.maxCtx {
+				w.maxCtx = n
+			}
+			board.SetCtx(w.tag, w.maxCtx)
+			return " · ctx≈" + humanTokens(w.maxCtx)
+		}
+		return ""
+	}
+	switch t {
+	case "init":
+		return ""
+	case "step_update":
+		su, _ := ev["step_update"].(map[string]any)
+		if su == nil {
+			return ""
+		}
+		st, _ := su["step_type"].(string)
+		state, _ := su["state"].(string)
+		line := strings.TrimSpace(st + " " + strings.ToLower(state))
+		if line == "" {
+			return ""
+		}
+		return line + ctx()
+	case "result":
+		res, _ := ev["result"].(map[string]any)
+		if res == nil {
+			return ""
+		}
+		status, _ := res["status"].(string)
+		line := "result " + strings.ToLower(status)
+		// comma-ok only (alice review 12-15): ERROR-shaped results may lack
+		// "response" or carry a non-string — an unchecked assert here would
+		// panic the tee goroutine, which sits outside the recover umbrella.
+		if resp, ok := res["response"].(string); ok {
+			if resp = strings.TrimSpace(resp); resp != "" {
+				line += " · " + truncate(resp, 60)
+			}
+		}
+		return line + ctx()
+	}
+	return ""
 }
 
 // textTail keeps the last n runes of s, prefixed with an ellipsis when cut.
